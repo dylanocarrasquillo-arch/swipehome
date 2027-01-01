@@ -1,0 +1,150 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: vitasdk/vitasdk:latest
+    steps:
+      - name: Compilar swipehome
+        run: |
+          set -e
+          mkdir -p src && cd src
+          cat > gesture.h <<'FIN_ARCHIVO'
+          // Detector del gesto: empezar en el borde inferior y subir rapido con un dedo.
+          // Coordenadas del panel: x 0..1919, y 0..1087 (1087 = abajo).
+          #ifndef GESTURE_H
+          #define GESTURE_H
+          #include <stdint.h>
+
+          #define EDGE_Y      970      // el dedo debe aparecer por debajo de esta linea
+          #define MIN_TRAVEL  380      // cuanto hay que subir (~35% de la pantalla)
+          #define MAX_TIME_US 400000u  // tiempo maximo del gesto
+
+          enum { G_IDLE, G_TRACK, G_IGNORE };
+          typedef struct { uint32_t t0; int16_t x0, y0; uint8_t state, id; } Gesture;
+
+          // Devuelve 1 una sola vez cuando el gesto se completa.
+          static inline int gesture_step(Gesture *g, unsigned n, unsigned id, int x, int y, uint32_t t) {
+              if (n == 0) { g->state = G_IDLE; return 0; }
+              if (n > 1)  { g->state = G_IGNORE; g->id = 0xFF; return 0; }
+              if (g->state == G_IDLE || (g->id != id && g->id != 0xFF)) {
+                  g->id = id; g->x0 = x; g->y0 = y; g->t0 = t;
+                  g->state = y >= EDGE_Y ? G_TRACK : G_IGNORE;
+                  return 0;
+              }
+              if (g->state != G_TRACK) return 0;
+              if (t - g->t0 > MAX_TIME_US) { g->state = G_IGNORE; return 0; }
+              int up = g->y0 - y, dx = x - g->x0;
+              if (up < MIN_TRAVEL) return 0;
+              if (dx < 0) dx = -dx;
+              g->state = G_IGNORE;
+              return dx * 2 <= up;
+          }
+          #endif
+          FIN_ARCHIVO
+          cat > main.c <<'FIN_ARCHIVO'
+          // swipehome - deslizar desde abajo = boton PS. Plugin de kernel (taiHEN).
+          // Sin hilos, sin memoria dinamica y sin escribir archivos: solo trabaja
+          // cuando el juego presenta un cuadro.
+          #include <psp2kern/types.h>
+          #include <psp2kern/ctrl.h>
+          #include <psp2kern/display.h>
+          #include <psp2kern/kernel/modulemgr.h>
+          #include <psp2kern/kernel/sysroot.h>
+          #include <psp2kern/kernel/threadmgr.h>
+          #include <psp2/touch.h>
+          #include <taihen.h>
+          #include "gesture.h"
+
+          int ksceTouchPeek(SceUInt32 port, SceTouchData *data, SceUInt32 n);
+          int ksceTouchSetSamplingState(SceUInt32 port, SceTouchSamplingState state);
+
+          #define EMU_SLOT    3   // ranura propia, para no chocar con plugins de mandos
+          #define EMU_SAMPLES 8   // pulsacion corta (una larga abre el menu rapido)
+
+          static tai_hook_ref_t hook_ref;
+          static SceUID hook_id = -1, last_pid = -1;
+          static unsigned retry;
+          static Gesture gst;
+
+          static inline void poll_touch(void) {
+              SceUID pid = ksceKernelGetProcessId();
+              if (pid != last_pid) {
+                  if (pid == KERNEL_PID || pid == ksceKernelSysrootGetShellPid())
+                      return;
+                  last_pid = pid;
+                  gst.state = G_IGNORE; gst.id = 0xFF;
+                  retry = 0;
+                  ksceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+              }
+
+              SceTouchData td;
+              td.reportNum = 0;
+              if (ksceTouchPeek(SCE_TOUCH_PORT_FRONT, &td, 1) < 1) {
+                  // tactil apagado por el juego: se reactiva de vez en cuando
+                  gst.state = G_IGNORE; gst.id = 0xFF;
+                  if ((++retry & 63) == 0)
+                      ksceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+                  return;
+              }
+              if (gesture_step(&gst, td.reportNum, td.report[0].id, td.report[0].x,
+                               td.report[0].y, (uint32_t)td.timeStamp))
+                  ksceCtrlSetButtonEmulation(0, EMU_SLOT, SCE_CTRL_PSBUTTON, SCE_CTRL_PSBUTTON, EMU_SAMPLES);
+          }
+
+          static int SetFrameBuf_hook(int head, int index, const SceDisplayFrameBuf *fb, int sync) {
+              if (head && fb)
+                  poll_touch();
+              return TAI_CONTINUE(int, hook_ref, head, index, fb, sync);
+          }
+
+          void _start() __attribute__((weak, alias("module_start")));
+          int module_start(SceSize args, void *argp) {
+              hook_id = taiHookFunctionExportForKernel(KERNEL_PID, &hook_ref,
+                  "SceDisplay", 0x9FED47AC, 0x16466675, SetFrameBuf_hook);
+              return hook_id < 0 ? SCE_KERNEL_START_FAILED : SCE_KERNEL_START_SUCCESS;
+          }
+
+          int module_stop(SceSize args, void *argp) {
+              if (hook_id >= 0)
+                  taiHookReleaseForKernel(hook_id, hook_ref);
+              return SCE_KERNEL_STOP_SUCCESS;
+          }
+          FIN_ARCHIVO
+          cat > swipehome.yml <<'FIN_ARCHIVO'
+          swipehome:
+            attributes: 0
+            version:
+              major: 1
+              minor: 0
+            main:
+              start: module_start
+              stop: module_stop
+          FIN_ARCHIVO
+          cat > CMakeLists.txt <<'FIN_ARCHIVO'
+          cmake_minimum_required(VERSION 3.5)
+          if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+            set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
+          endif()
+          project(swipehome C)
+          include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
+          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -std=gnu99")
+          set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -nostdlib")
+          add_executable(swipehome main.c)
+          target_link_libraries(swipehome
+            gcc
+            taihenForKernel_stub
+            SceThreadmgrForDriver_stub
+            SceSysrootForDriver_stub
+            SceCtrlForDriver_stub
+            SceTouchForDriver_stub
+          )
+          vita_create_self(swipehome.skprx swipehome UNSAFE CONFIG ${CMAKE_SOURCE_DIR}/swipehome.yml)
+          FIN_ARCHIVO
+          cmake -S . -B build
+          cmake --build build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swipehome
+          path: src/build/swipehome.skprx
+          if-no-files-found: error
