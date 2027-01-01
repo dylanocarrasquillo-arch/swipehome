@@ -40,10 +40,28 @@ jobs:
               g->state = G_IGNORE;
               return dx * 2 <= up;
           }
+
+          // Segundo toque: LiveArea -> pantalla de iconos.
+          #define HOME_DELAY_US  700000u   // espera a que termine la animacion
+          #define HOME_EXPIRE_US 2500000u  // si no se pudo, se olvida
+          #define GAME_QUIET_US  250000u   // el juego debe llevar esto sin dibujar
+          typedef struct { uint32_t t0, game; uint8_t pending; } Home;
+
+          static inline void home_arm(Home *h, uint32_t now) { h->t0 = h->game = now; h->pending = 1; }
+
+          // Se llama por cuadro mientras haya uno pendiente. 1 = dar el segundo toque.
+          static inline int home_step(Home *h, int is_shell, uint32_t now) {
+              uint32_t dt = now - h->t0;
+              if (dt > HOME_EXPIRE_US) { h->pending = 0; return 0; }
+              if (!is_shell) { h->game = now; return 0; }
+              if (dt < HOME_DELAY_US || now - h->game < GAME_QUIET_US) return 0;
+              h->pending = 0;
+              return 1;
+          }
           #endif
           FIN_ARCHIVO
           cat > main.c <<'FIN_ARCHIVO'
-          // swipehome - deslizar desde abajo = boton PS. Plugin de kernel (taiHEN).
+          // swipehome - deslizar desde abajo = ir a los iconos. Plugin de kernel (taiHEN).
           // Sin hilos, sin memoria dinamica y sin escribir archivos: solo trabaja
           // cuando el juego presenta un cuadro.
           #include <psp2kern/types.h>
@@ -66,9 +84,17 @@ jobs:
           static SceUID hook_id = -1, last_pid = -1;
           static unsigned retry;
           static Gesture gst;
+          static Home home;
+
+          static inline void press_ps(void) {
+              ksceCtrlSetButtonEmulation(0, EMU_SLOT, SCE_CTRL_PSBUTTON, SCE_CTRL_PSBUTTON, EMU_SAMPLES);
+          }
 
           static inline void poll_touch(void) {
               SceUID pid = ksceKernelGetProcessId();
+              if (home.pending && pid != KERNEL_PID &&
+                  home_step(&home, pid == ksceKernelSysrootGetShellPid(), ksceKernelGetSystemTimeLow()))
+                  press_ps();
               if (pid != last_pid) {
                   if (pid == KERNEL_PID || pid == ksceKernelSysrootGetShellPid())
                       return;
@@ -88,8 +114,10 @@ jobs:
                   return;
               }
               if (gesture_step(&gst, td.reportNum, td.report[0].id, td.report[0].x,
-                               td.report[0].y, (uint32_t)td.timeStamp))
-                  ksceCtrlSetButtonEmulation(0, EMU_SLOT, SCE_CTRL_PSBUTTON, SCE_CTRL_PSBUTTON, EMU_SAMPLES);
+                               td.report[0].y, (uint32_t)td.timeStamp)) {
+                  press_ps();
+                  home_arm(&home, ksceKernelGetSystemTimeLow());
+              }
           }
 
           static int SetFrameBuf_hook(int head, int index, const SceDisplayFrameBuf *fb, int sync) {
