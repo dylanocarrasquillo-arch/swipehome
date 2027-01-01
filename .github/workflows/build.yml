@@ -86,15 +86,18 @@ jobs:
           static Gesture gst;
           static Home home;
 
-          static inline void press_ps(void) {
-              ksceCtrlSetButtonEmulation(0, EMU_SLOT, SCE_CTRL_PSBUTTON, SCE_CTRL_PSBUTTON, EMU_SAMPLES);
+          // PS: juego -> LiveArea.  L: LiveArea -> iconos (PS abriria la lista de apps).
+          #define BTN_L (SCE_CTRL_LTRIGGER | SCE_CTRL_L1)
+
+          static inline void press(unsigned int b) {
+              ksceCtrlSetButtonEmulation(0, EMU_SLOT, b, b, EMU_SAMPLES);
           }
 
           static inline void poll_touch(void) {
               SceUID pid = ksceKernelGetProcessId();
               if (home.pending && pid != KERNEL_PID &&
                   home_step(&home, pid == ksceKernelSysrootGetShellPid(), ksceKernelGetSystemTimeLow()))
-                  press_ps();
+                  press(BTN_L);
               if (pid != last_pid) {
                   if (pid == KERNEL_PID || pid == ksceKernelSysrootGetShellPid())
                       return;
@@ -115,7 +118,7 @@ jobs:
               }
               if (gesture_step(&gst, td.reportNum, td.report[0].id, td.report[0].x,
                                td.report[0].y, (uint32_t)td.timeStamp)) {
-                  press_ps();
+                  press(SCE_CTRL_PSBUTTON);
                   home_arm(&home, ksceKernelGetSystemTimeLow());
               }
           }
@@ -156,7 +159,7 @@ jobs:
           endif()
           project(swipehome C)
           include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
-          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -std=gnu99")
+          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -mgeneral-regs-only -std=gnu99")
           set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -nostdlib")
           add_executable(swipehome main.c)
           target_link_libraries(swipehome
